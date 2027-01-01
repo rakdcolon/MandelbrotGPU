@@ -4,21 +4,37 @@ import XCTest
 @testable import MandelbrotGPU
 
 final class ExportTests: XCTestCase {
+    // Observe the destination and dispatch from the real export and draw paths.
+    private final class RecordingRenderer: MandelbrotRenderer {
+        var lastDispatch: (texture: MTLTexture, grid: MTLSize, buffer: MTLCommandBuffer)?
+
+        override func encodeMandelbrot(to texture: MTLTexture, in commandBuffer: MTLCommandBuffer) -> MTLSize? {
+            guard let grid = super.encodeMandelbrot(to: texture, in: commandBuffer) else { return nil }
+            lastDispatch = (texture, grid, commandBuffer)
+            return grid
+        }
+    }
+
     @MainActor
     func testSavedPNGMatchesPreview() throws {
         guard let device = MTLCreateSystemDefaultDevice(), device.hasUnifiedMemory else {
             throw XCTSkip("Requires a Metal device with shared textures.")
         }
-        let view = MTKView(frame: .zero, device: device)
+        let width = 1920, height = 1080
+        let view = MTKView(frame: CGRect(x: 0, y: 0, width: width, height: height), device: device)
         view.isPaused = true
+        view.framebufferOnly = false
         let previousRenderer = MandelbrotRenderer.shared
         defer { MandelbrotRenderer.shared = previousRenderer }
-        let renderer = MandelbrotRenderer(view: view)
+        let renderer = RecordingRenderer(view: view)
         // An off-center view catches a reset to the default camera or a vertical flip.
-        renderer.center = SIMD2(-0.625, 0.125)
-        renderer.scale = 1.5
+        let center = SIMD2<Float>(-0.625, 0.125)
+        let scale: Float = 1.5
+        renderer.center = center
+        renderer.targetCenter = center
+        renderer.scale = scale
+        renderer.targetScale = scale
 
-        let width = 1920, height = 1080
         view.autoResizeDrawable = false
         view.drawableSize = CGSize(width: width, height: height)
         let descriptor = MTLTextureDescriptor.texture2DDescriptor(
@@ -43,6 +59,27 @@ final class ExportTests: XCTestCase {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).png")
         defer { try? FileManager.default.removeItem(at: url) }
         autoreleasepool { renderer.exportCurrentImage(to: url) }
+        XCTAssertEqual(renderer.lastDispatch?.grid.width, 15360)
+        XCTAssertEqual(renderer.lastDispatch?.grid.height, 8640)
+        renderer.lastDispatch = nil
+
+        // Acquire the next drawable before drawing so we can check the actual shader destination.
+        let drawable = try XCTUnwrap(view.currentDrawable)
+        view.draw()
+        let next = try XCTUnwrap(renderer.lastDispatch)
+        XCTAssertTrue(next.texture === drawable.texture)
+        XCTAssertEqual(next.texture.width, width)
+        XCTAssertEqual(next.texture.height, height)
+        XCTAssertEqual(next.grid.width, next.texture.width)
+        XCTAssertEqual(next.grid.height, next.texture.height)
+        XCTAssertEqual(next.grid.depth, 1)
+        XCTAssertEqual(renderer.center, center)
+        XCTAssertEqual(renderer.scale, scale)
+        next.buffer.waitUntilCompleted()
+        XCTAssertEqual(next.buffer.status, .completed, String(describing: next.buffer.error))
+        print("After export: drawable \(next.texture.width)×\(next.texture.height), "
+              + "grid \(next.grid.width)×\(next.grid.height)")
+
         let data = try Data(contentsOf: url)
         XCTAssertTrue(data.starts(with: [137, 80, 78, 71, 13, 10, 26, 10]), "Expected a PNG")
         let png = try XCTUnwrap(NSBitmapImageRep(data: data))
