@@ -57,6 +57,8 @@ final class PreviewResizeTests: XCTestCase {
                 pixel(5 * width / 8, height / 4),
                 pixel(width / 4, height / 2)
             ]
+            print("Preview \(texture.width)×\(texture.height), grid \(grid.width)×\(grid.height), "
+                  + "center \(renderer.center), scale \(renderer.scale), BGRA \(samples)")
             XCTAssertNotEqual(samples[0], samples[2])
             XCTAssertEqual(samples[2], SIMD4(0, 0, 0, 255))
             XCTAssertEqual(pixel(width - 1, height - 1).w, 255)
