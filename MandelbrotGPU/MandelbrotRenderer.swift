@@ -12,10 +12,8 @@ class MandelbrotRenderer: NSObject, MTKViewDelegate {
     private let device: MTLDevice
     private let commandQueue: MTLCommandQueue
     private var computePipeline: MTLComputePipelineState!
-    private var uniformsBuffer: MTLBuffer!
-    private var outputTexture: MTLTexture!
 
-    private let targetSize = MTLSize(width: 15360, height: 8640, depth: 1)
+    private static let exportSize = MTLSize(width: 15360, height: 8640, depth: 1)
     static var shared: MandelbrotRenderer?
 
     // Interaction State
@@ -35,19 +33,7 @@ class MandelbrotRenderer: NSObject, MTKViewDelegate {
         super.init()
         MandelbrotRenderer.shared = self
         view.delegate = self
-        createOutputTexture()
         loadShader()
-    }
-
-    private func createOutputTexture() {
-        let desc = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .bgra8Unorm,
-            width: targetSize.width,
-            height: targetSize.height,
-            mipmapped: false
-        )
-        desc.usage = [.shaderWrite, .shaderRead]
-        outputTexture = device.makeTexture(descriptor: desc)
     }
 
     private func loadShader() {
@@ -59,87 +45,90 @@ class MandelbrotRenderer: NSObject, MTKViewDelegate {
         computePipeline = try! device.makeComputePipelineState(function: kernel)
     }
 
-    func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
+    func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {
+        // MetalKit resizes the drawable. Each draw uses the acquired texture's pixel size.
+    }
 
     func draw(in view: MTKView) {
-        guard let drawable = view.currentDrawable,
-              let commandBuffer = commandQueue.makeCommandBuffer(),
-              let encoder = commandBuffer.makeComputeCommandEncoder() else { return }
+        guard view.drawableSize.width > 0, view.drawableSize.height > 0,
+              let drawable = view.currentDrawable,
+              let commandBuffer = commandQueue.makeCommandBuffer() else { return }
 
         // Smooth zoom interpolation
         let lerpAmount = zoomAnimationSpeed
         scale += (targetScale - scale) * lerpAmount
         center += (targetCenter - center) * lerpAmount
 
-        // Encode Mandelbrot uniforms
-        let uniforms = MandelbrotUniforms(center: center, scale: scale, maxIterations: maxIterations)
-        uniformsBuffer = device.makeBuffer(bytes: [uniforms],
-                                           length: MemoryLayout<MandelbrotUniforms>.stride,
-                                           options: [])
+        guard encodeMandelbrot(to: drawable.texture, in: commandBuffer) != nil else { return }
+        commandBuffer.present(drawable)
+        commandBuffer.commit()
+    }
+
+    func encodeMandelbrot(to texture: MTLTexture, in commandBuffer: MTLCommandBuffer) -> MTLSize? {
+        guard let encoder = commandBuffer.makeComputeCommandEncoder() else { return nil }
+
+        var uniforms = MandelbrotUniforms(center: center, scale: scale, maxIterations: maxIterations)
         encoder.setComputePipelineState(computePipeline)
-        encoder.setTexture(outputTexture, index: 0)
-        encoder.setBuffer(uniformsBuffer, offset: 0, index: 0)
+        encoder.setTexture(texture, index: 0)
+        encoder.setBytes(&uniforms, length: MemoryLayout<MandelbrotUniforms>.stride, index: 0)
 
         let w = computePipeline.threadExecutionWidth
         let h = computePipeline.maxTotalThreadsPerThreadgroup / w
         let threadsPerGroup = MTLSize(width: w, height: h, depth: 1)
-        let threadsPerGrid = MTLSize(width: outputTexture.width, height: outputTexture.height, depth: 1)
+        let threadsPerGrid = MTLSize(width: texture.width, height: texture.height, depth: 1)
 
         encoder.dispatchThreads(threadsPerGrid, threadsPerThreadgroup: threadsPerGroup)
         encoder.endEncoding()
 
-        // Copy centered portion of high-res texture to screen
-        if let blit = commandBuffer.makeBlitCommandEncoder() {
-            let outWidth = outputTexture.width
-            let outHeight = outputTexture.height
-            let drawWidth = drawable.texture.width
-            let drawHeight = drawable.texture.height
+        return threadsPerGrid
+    }
 
-            let offsetX = max((outWidth - drawWidth) / 2, 0)
-            let offsetY = max((outHeight - drawHeight) / 2, 0)
-            let copyWidth = min(outWidth, drawWidth)
-            let copyHeight = min(outHeight, drawHeight)
-
-            blit.copy(from: outputTexture,
-                      sourceSlice: 0, sourceLevel: 0,
-                      sourceOrigin: MTLOrigin(x: offsetX, y: offsetY, z: 0),
-                      sourceSize: MTLSize(width: copyWidth, height: copyHeight, depth: 1),
-                      to: drawable.texture,
-                      destinationSlice: 0, destinationLevel: 0,
-                      destinationOrigin: MTLOrigin(x: 0, y: 0, z: 0))
-            blit.endEncoding()
+    func exportCurrentImage(to url: URL) {
+        let width = Self.exportSize.width
+        let height = Self.exportSize.height
+        // Match the RGBA layout of the PNG bitmap context.
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .rgba8Unorm, width: width, height: height, mipmapped: false
+        )
+        descriptor.usage = .shaderWrite
+        descriptor.storageMode = device.hasUnifiedMemory ? .shared : .managed
+        guard let texture = device.makeTexture(descriptor: descriptor),
+              let commandBuffer = commandQueue.makeCommandBuffer(),
+              encodeMandelbrot(to: texture, in: commandBuffer) != nil else {
+            print("Failed to prepare the export render.")
+            return
         }
 
-        commandBuffer.present(drawable)
+        if texture.storageMode == .managed {
+            guard let blit = commandBuffer.makeBlitCommandEncoder() else {
+                print("Failed to synchronize the export texture.")
+                return
+            }
+            blit.synchronize(resource: texture)
+            blit.endEncoding()
+        }
         commandBuffer.commit()
-    }
-    
-    func exportCurrentImage(to url: URL) {
-        let width = outputTexture.width
-        let height = outputTexture.height
-
-        let bytesPerPixel = 4
-        let bytesPerRow = width * bytesPerPixel
-        let dataSize = height * bytesPerRow
-
-        let region = MTLRegionMake2D(0, 0, width, height)
-        let buffer = UnsafeMutableRawPointer.allocate(byteCount: dataSize, alignment: bytesPerPixel)
-        defer { buffer.deallocate() }
-
-        outputTexture.getBytes(buffer,
-                               bytesPerRow: bytesPerRow,
-                               from: region,
-                               mipmapLevel: 0)
+        commandBuffer.waitUntilCompleted()
+        guard commandBuffer.status == .completed else {
+            print("Export render failed: \(commandBuffer.error?.localizedDescription ?? "Unknown error")")
+            return
+        }
 
         guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
-              let context = CGContext(data: buffer,
+              let context = CGContext(data: nil,
                                       width: width,
                                       height: height,
                                       bitsPerComponent: 8,
-                                      bytesPerRow: bytesPerRow,
+                                      bytesPerRow: width * 4,
                                       space: colorSpace,
                                       bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue),
-              let cgImage = context.makeImage() else {
+              let pixels = context.data else {
+            print("Failed to allocate the export bitmap.")
+            return
+        }
+        texture.getBytes(pixels, bytesPerRow: context.bytesPerRow,
+                         from: MTLRegionMake2D(0, 0, width, height), mipmapLevel: 0)
+        guard let cgImage = context.makeImage() else {
             print("Failed to create CGImage.")
             return
         }
@@ -152,7 +141,8 @@ class MandelbrotRenderer: NSObject, MTKViewDelegate {
 
         do {
             try pngData.write(to: url)
-            print("✅ Image exported to \(url.path)")
+            let milliseconds = (commandBuffer.gpuEndTime - commandBuffer.gpuStartTime) * 1000
+            print("✅ Exported \(width)×\(height) to \(url.path) on \(device.name) (\(milliseconds) ms GPU)")
         } catch {
             print("❌ Failed to write image: \(error)")
         }
