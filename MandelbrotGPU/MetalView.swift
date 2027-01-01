@@ -9,7 +9,7 @@ struct MetalView: NSViewRepresentable {
         let view = ZoomableMTKView(frame: .zero, device: device)
         view.enableSetNeedsDisplay = false
         view.isPaused = false
-        view.framebufferOnly = false
+        view.framebufferOnly = false  // The compute shader writes directly to the drawable.
         view.colorPixelFormat = .bgra8Unorm
 
         let r = MandelbrotRenderer(view: view)
