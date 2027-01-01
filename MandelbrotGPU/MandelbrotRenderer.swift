@@ -141,7 +141,8 @@ class MandelbrotRenderer: NSObject, MTKViewDelegate {
 
         do {
             try pngData.write(to: url)
-            print("✅ Image exported to \(url.path)")
+            let milliseconds = (commandBuffer.gpuEndTime - commandBuffer.gpuStartTime) * 1000
+            print("✅ Exported \(width)×\(height) to \(url.path) on \(device.name) (\(milliseconds) ms GPU)")
         } catch {
             print("❌ Failed to write image: \(error)")
         }
